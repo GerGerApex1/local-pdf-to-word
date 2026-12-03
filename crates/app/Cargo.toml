@@ -1,0 +1,24 @@
+[package]
+name = "pdf2word-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Tauri v2 desktop UI for Local PDF to Word"
+
+[lib]
+name = "pdf2word_app_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pdf2word-core = { path = "../core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }

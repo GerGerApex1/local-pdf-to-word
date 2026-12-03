@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Local PDF to Word</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div>
+          <h1>Local PDF to Word</h1>
+          <p class="subtitle">Offline PDF-to-DOCX powered by PDFium, PaddleOCR ONNX &amp; docx-rs</p>
+        </div>
+        <div class="header-actions">
+          <button id="refresh-env-btn" class="btn btn-secondary" type="button">Check Setup</button>
+          <button id="open-output-btn" class="btn btn-secondary" type="button" disabled>
+            Open Output Folder
+          </button>
+        </div>
+      </header>
+
+      <section id="setup-banner" class="setup-banner">
+        <div class="setup-item">
+          <div class="setup-meta">
+            <span id="pdfium-badge" class="badge badge-warn">Checking PDFium...</span>
+            <span id="pdfium-detail" class="setup-detail"></span>
+          </div>
+          <button id="locate-pdfium-btn" class="btn btn-small btn-secondary" type="button">
+            Locate PDFium
+          </button>
+        </div>
+        <div class="setup-item">
+          <div class="setup-meta">
+            <span id="model-badge" class="badge badge-warn">Checking Models...</span>
+            <span id="model-detail" class="setup-detail"></span>
+          </div>
+          <button id="download-models-btn" class="btn btn-small btn-primary" type="button">
+            Download Models
+          </button>
+        </div>
+        <div id="download-progress-wrap" class="download-progress hidden">
+          <div class="progress-label">
+            <span id="download-progress-text">Downloading model...</span>
+            <span id="download-progress-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="download-progress-bar" class="progress-fill"></div>
+          </div>
+        </div>
+      </section>
+
+      <div id="toast-banner" class="toast hidden" role="alert"></div>
+
+      <main class="workspace-grid">
+        <section class="left-pane">
+          <div class="card">
+            <div class="card-header">
+              <h2>1. PDF Queue</h2>
+              <div class="btn-group">
+                <button id="add-files-btn" class="btn btn-small btn-primary" type="button">
+                  Add PDFs
+                </button>
+                <button id="clear-queue-btn" class="btn btn-small btn-secondary" type="button">
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div id="dropzone" class="dropzone" tabindex="0">
+              <p class="dropzone-title">Drag &amp; drop PDF files here</p>
+              <p class="dropzone-hint">Supports single files or batch conversion queues</p>
+            </div>
+
+            <ul id="queue-list" class="queue-list">
+              <li class="queue-empty">No PDFs queued yet.</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>2. Conversion Settings</h2>
+            </div>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>OCR Language</span>
+                <select id="language-select">
+                  <option value="english">English (PP-OCRv5)</option>
+                  <option value="chinese_english">Chinese &amp; English (PP-OCRv5)</option>
+                  <option value="latin">Latin Scripts (PP-OCRv5)</option>
+                  <option value="japanese">Japanese &amp; English (PP-OCRv5)</option>
+                  <option value="korean">Korean &amp; English (PP-OCRv5)</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>DPI Preset</span>
+                <select id="dpi-select">
+                  <option value="300" selected>300 DPI (Recommended)</option>
+                  <option value="150">150 DPI (Faster)</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Page Range (optional)</span>
+                <input
+                  id="page-range-input"
+                  type="text"
+                  placeholder="All pages (e.g. 1-5, 8)"
+                  autocomplete="off"
+                />
+              </label>
+
+              <div class="field">
+                <span>Output Folder</span>
+                <div class="folder-picker">
+                  <input id="output-dir-input" type="text" readonly placeholder="Select folder..." />
+                  <button id="choose-output-btn" class="btn btn-small btn-secondary" type="button">
+                    Browse
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="action-bar">
+              <button id="start-btn" class="btn btn-primary" type="button" disabled>
+                Start Conversion
+              </button>
+              <button id="cancel-btn" class="btn btn-danger" type="button" disabled>
+                Cancel
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>3. Progress &amp; Logs</h2>
+              <span id="progress-summary" class="muted">Idle</span>
+            </div>
+            <div class="progress-track">
+              <div id="conversion-progress-bar" class="progress-fill"></div>
+            </div>
+            <pre id="log-console" class="log-console">Ready.</pre>
+          </div>
+        </section>
+
+        <section class="right-pane card">
+          <div class="card-header">
+            <h2>Verification Preview</h2>
+            <div class="preview-nav">
+              <button id="prev-page-btn" class="btn btn-small btn-secondary" type="button" disabled>
+                Prev
+              </button>
+              <select id="preview-page-select" disabled></select>
+              <button id="next-page-btn" class="btn btn-small btn-secondary" type="button" disabled>
+                Next
+              </button>
+            </div>
+          </div>
+
+          <div class="preview-split">
+            <div class="preview-panel">
+              <h3>Rendered PDF Page</h3>
+              <div id="preview-image-wrap" class="preview-image-wrap">
+                <p class="muted">Page image appears here during conversion.</p>
+              </div>
+            </div>
+
+            <div class="preview-panel">
+              <h3>Extracted Word Content</h3>
+              <pre id="preview-text" class="preview-text">Extracted text appears here after OCR.</pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

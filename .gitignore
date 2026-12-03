@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/target
+**/*.rs.bk
+
+# Frontend dependencies and build artifacts
+crates/app/ui/node_modules
+crates/app/ui/dist
+
+# Large ML models, dictionaries, and native runtime binaries
+*.onnx
+*.ort
+models/
+pdfium.dll
+libpdfium.so
+libpdfium.dylib
+onnxruntime.dll
+libonnxruntime.so*
+libonnxruntime.dylib
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
