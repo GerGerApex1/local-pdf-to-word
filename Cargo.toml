@@ -17,7 +17,7 @@ image = "0.25"
 pdfium-render = { version = "0.9", features = ["thread_safe"] }
 docx-rs = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 directories = "6"
 tracing = "0.1"
