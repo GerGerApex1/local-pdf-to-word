@@ -22,6 +22,15 @@ pub enum CoreError {
         searched: Vec<String>,
     },
 
+    /// Downloading or extracting the precompiled PDFium library failed.
+    #[error("Failed to download PDFium from {url}: {message}")]
+    PdfiumDownloadFailed {
+        /// Source URL.
+        url: String,
+        /// Underlying failure message.
+        message: String,
+    },
+
     /// Opening a PDF file via PDFium failed.
     #[error("Failed to load PDF document: {0}")]
     PdfLoadFailed(String),

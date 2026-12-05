@@ -4,8 +4,8 @@ mod commands;
 mod events;
 
 use commands::{
-    cancel_conversion, check_environment, download_models, open_output_folder, set_pdfium_path,
-    start_conversion, AppState,
+    cancel_conversion, check_environment, download_models, download_pdfium, open_output_folder,
+    set_pdfium_path, start_conversion, AppState,
 };
 use serde::Serialize;
 
@@ -36,6 +36,7 @@ pub fn run() {
             ping,
             check_environment,
             set_pdfium_path,
+            download_pdfium,
             download_models,
             start_conversion,
             cancel_conversion,

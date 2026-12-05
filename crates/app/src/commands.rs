@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use pdf2word_core::{
-    convert_pdf_with_engine, discover_pdfium_library, ConversionConfig, ConversionEvent, CoreError,
-    ModelCacheStatus, ModelManager, OcrLanguage, PaddleOcrEngine, PdfiumStatus,
+    convert_pdf_with_engine, discover_pdfium_library, ensure_pdfium_library, ConversionConfig,
+    ConversionEvent, CoreError, ModelCacheStatus, ModelManager, OcrLanguage, PaddleOcrEngine,
+    PdfiumStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -17,9 +18,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::{
     ConversionCompleteEvent, ConversionErrorEvent, ConversionProgressEvent, LogEvent,
-    ModelDownloadProgressEvent, PagePreviewEvent, EVENT_CONVERSION_COMPLETE,
-    EVENT_CONVERSION_ERROR, EVENT_CONVERSION_PROGRESS, EVENT_LOG, EVENT_MODEL_DOWNLOAD_PROGRESS,
-    EVENT_PAGE_PREVIEW,
+    ModelDownloadProgressEvent, PagePreviewEvent, PdfiumDownloadProgressEvent,
+    EVENT_CONVERSION_COMPLETE, EVENT_CONVERSION_ERROR, EVENT_CONVERSION_PROGRESS, EVENT_LOG,
+    EVENT_MODEL_DOWNLOAD_PROGRESS, EVENT_PAGE_PREVIEW, EVENT_PDFIUM_DOWNLOAD_PROGRESS,
 };
 
 /// Shared application state managed by Tauri.
@@ -112,7 +113,7 @@ fn unique_output_docx_path(
 async fn install_cancel_token(state: &AppState) -> Result<CancellationToken, String> {
     let mut guard = state.active_cancel.lock().await;
     if guard.is_some() {
-        return Err("Another conversion or model download is already in progress.".to_string());
+        return Err("Another conversion or download is already in progress.".to_string());
     }
     let token = CancellationToken::new();
     *guard = Some(token.clone());
@@ -164,6 +165,63 @@ pub async fn set_pdfium_path(
     }
 
     build_environment_status(&app, Some(candidate.as_path()), language)
+}
+
+/// Downloads and extracts the precompiled platform PDFium shared library from
+/// `bblanchon/pdfium-binaries` into the local app-data cache if not already present.
+#[tauri::command]
+pub async fn download_pdfium(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PdfiumStatus, String> {
+    let custom_pdfium = read_custom_pdfium_path(&state)?;
+    let existing = discover_pdfium_library(custom_pdfium.as_deref());
+    if existing.available {
+        return Ok(existing);
+    }
+
+    let token = install_cancel_token(&state).await?;
+    let cancel_holder = Arc::clone(&state.active_cancel);
+
+    let result = async {
+        emit_log(
+            &app,
+            "info",
+            "Downloading precompiled PDFium library from bblanchon/pdfium-binaries...",
+        );
+
+        let app_clone = app.clone();
+        let status = ensure_pdfium_library(custom_pdfium.as_deref(), &token, |progress| {
+            let _ = app_clone.emit(
+                EVENT_PDFIUM_DOWNLOAD_PROGRESS,
+                PdfiumDownloadProgressEvent {
+                    asset_name: progress.asset_name,
+                    library_filename: progress.library_filename,
+                    stage: progress.stage,
+                    bytes_downloaded: progress.bytes_downloaded,
+                    total_bytes: progress.total_bytes,
+                },
+            );
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if let Some(ref resolved) = status.resolved_path {
+            emit_log(
+                &app,
+                "info",
+                format!("PDFium ready at '{}'.", resolved.display()),
+            );
+        } else {
+            emit_log(&app, "info", "PDFium shared library is ready.");
+        }
+
+        Ok(status)
+    }
+    .await;
+
+    clear_cancel_token(&cancel_holder).await;
+    result
 }
 
 /// Downloads and SHA-256-verifies PaddleOCR ONNX models for `language` without blocking the UI.
@@ -310,16 +368,75 @@ async fn run_batch_conversion(
 
     let pdfium_status = discover_pdfium_library(custom_pdfium.as_deref());
     if !pdfium_status.available {
-        let msg = "PDFium shared library not found. Use 'Locate PDFium' in the setup banner or place pdfium.dll / libpdfium next to the app.".to_string();
-        emit_log(&app, "error", &msg);
-        let _ = app.emit(
-            EVENT_CONVERSION_ERROR,
-            ConversionErrorEvent {
-                file_path: None,
-                message: msg,
-            },
+        emit_log(
+            &app,
+            "info",
+            "PDFium shared library not found locally. Downloading automatically from bblanchon/pdfium-binaries...",
         );
-        return;
+
+        let app_clone = app.clone();
+        match ensure_pdfium_library(custom_pdfium.as_deref(), &token, |progress| {
+            let _ = app_clone.emit(
+                EVENT_PDFIUM_DOWNLOAD_PROGRESS,
+                PdfiumDownloadProgressEvent {
+                    asset_name: progress.asset_name,
+                    library_filename: progress.library_filename,
+                    stage: progress.stage,
+                    bytes_downloaded: progress.bytes_downloaded,
+                    total_bytes: progress.total_bytes,
+                },
+            );
+        })
+        .await
+        {
+            Ok(status) => {
+                if let Some(ref resolved) = status.resolved_path {
+                    emit_log(
+                        &app,
+                        "info",
+                        format!("Downloaded PDFium to '{}'.", resolved.display()),
+                    );
+                }
+            }
+            Err(CoreError::Cancelled) => {
+                emit_log(&app, "warn", "PDFium download cancelled by user.");
+                let _ = app.emit(
+                    EVENT_CONVERSION_COMPLETE,
+                    ConversionCompleteEvent {
+                        total_files,
+                        succeeded_files: 0,
+                        cancelled: true,
+                        output_dir: output_dir.display().to_string(),
+                        output_files: Vec::new(),
+                    },
+                );
+                return;
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Automatic PDFium download failed: {err}. Use 'Locate PDFium' to pick a local binary."
+                );
+                emit_log(&app, "error", &msg);
+                let _ = app.emit(
+                    EVENT_CONVERSION_ERROR,
+                    ConversionErrorEvent {
+                        file_path: None,
+                        message: msg,
+                    },
+                );
+                let _ = app.emit(
+                    EVENT_CONVERSION_COMPLETE,
+                    ConversionCompleteEvent {
+                        total_files,
+                        succeeded_files: 0,
+                        cancelled: false,
+                        output_dir: output_dir.display().to_string(),
+                        output_files: Vec::new(),
+                    },
+                );
+                return;
+            }
+        }
     }
 
     emit_log(

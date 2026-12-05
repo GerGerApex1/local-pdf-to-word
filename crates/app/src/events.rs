@@ -1,14 +1,25 @@
 //! Typed event names and payloads emitted from the Tauri backend to the frontend UI.
 
-use pdf2word_core::{OcrLanguage, TextBlock};
+use pdf2word_core::{OcrLanguage, PdfiumDownloadStage, TextBlock};
 use serde::Serialize;
 
+pub const EVENT_PDFIUM_DOWNLOAD_PROGRESS: &str = "pdfium-download-progress";
 pub const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 pub const EVENT_CONVERSION_PROGRESS: &str = "conversion-progress";
 pub const EVENT_PAGE_PREVIEW: &str = "conversion-page-preview";
 pub const EVENT_LOG: &str = "conversion-log";
 pub const EVENT_CONVERSION_COMPLETE: &str = "conversion-complete";
 pub const EVENT_CONVERSION_ERROR: &str = "conversion-error";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfiumDownloadProgressEvent {
+    pub asset_name: String,
+    pub library_filename: String,
+    pub stage: PdfiumDownloadStage,
+    pub bytes_downloaded: u64,
+    pub total_bytes: Option<u64>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

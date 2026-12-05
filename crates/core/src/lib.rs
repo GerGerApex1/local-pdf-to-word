@@ -22,7 +22,11 @@ pub use models::{
 };
 pub use ocr::{BoundingBox, OcrEngine, PaddleOcrEngine, TextBox};
 pub use page_range::parse_page_range;
-pub use pdf::{discover_pdfium_library, encode_preview_png_base64, PdfRenderer, PdfiumStatus};
+pub use pdf::{
+    current_platform_pdfium_asset, discover_pdfium_library, download_pdfium_to_dir,
+    encode_preview_png_base64, ensure_pdfium_library, managed_pdfium_dir, PdfRenderer,
+    PdfiumAssetSpec, PdfiumDownloadProgress, PdfiumDownloadStage, PdfiumStatus,
+};
 
 /// Returns the crate version string from `Cargo.toml`.
 #[must_use]

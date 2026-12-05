@@ -24,6 +24,14 @@ interface EnvironmentStatus {
   defaultOutputDir: string;
 }
 
+interface PdfiumDownloadProgressEvent {
+  assetName: string;
+  libraryFilename: string;
+  stage: "downloading" | "extracting";
+  bytesDownloaded: number;
+  totalBytes: number | null;
+}
+
 interface ModelDownloadProgressEvent {
   language: OcrLanguage;
   fileName: string;
@@ -79,6 +87,7 @@ const state = {
   busy: false,
   lastOutputDir: "",
   env: null as EnvironmentStatus | null,
+  pdfiumAutoAttempted: false,
   previews: [] as PagePreviewEvent[],
   previewIndex: -1,
 };
@@ -95,6 +104,7 @@ const pdfiumBadge = byId<HTMLSpanElement>("pdfium-badge");
 const pdfiumDetail = byId<HTMLSpanElement>("pdfium-detail");
 const modelBadge = byId<HTMLSpanElement>("model-badge");
 const modelDetail = byId<HTMLSpanElement>("model-detail");
+const downloadPdfiumBtn = byId<HTMLButtonElement>("download-pdfium-btn");
 const locatePdfiumBtn = byId<HTMLButtonElement>("locate-pdfium-btn");
 const downloadModelsBtn = byId<HTMLButtonElement>("download-models-btn");
 const refreshEnvBtn = byId<HTMLButtonElement>("refresh-env-btn");
@@ -133,6 +143,10 @@ function fileBasename(fullPath: string): string {
   return parts[parts.length - 1] || fullPath;
 }
 
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function showToast(message: string, kind: "error" | "info" = "error"): void {
   toastBanner.textContent = message;
   toastBanner.className = kind === "info" ? "toast info" : "toast";
@@ -162,8 +176,10 @@ function syncButtons(): void {
   cancelBtn.disabled = !state.busy;
   addFilesBtn.disabled = state.busy;
   clearQueueBtn.disabled = state.busy || state.queue.length === 0;
+  downloadPdfiumBtn.disabled = state.busy || Boolean(state.env?.pdfium.available);
   downloadModelsBtn.disabled = state.busy || Boolean(state.env?.models.ready);
   locatePdfiumBtn.disabled = state.busy;
+  refreshEnvBtn.disabled = state.busy;
   languageSelect.disabled = state.busy;
 
   const outPath = outputDirInput.value.trim() || state.lastOutputDir;
@@ -287,7 +303,7 @@ function applyEnvironment(env: EnvironmentStatus): void {
     pdfiumBadge.className = "badge badge-err";
     pdfiumBadge.textContent = "PDFium Missing";
     pdfiumDetail.textContent =
-      "Install pdfium.dll / libpdfium from bblanchon/pdfium-binaries or click 'Locate PDFium'.";
+      "Not found locally. Click 'Download PDFium' to fetch from bblanchon/pdfium-binaries or 'Locate PDFium'.";
   }
 
   if (env.models.ready) {
@@ -317,7 +333,65 @@ async function refreshEnvironment(): Promise<void> {
   }
 }
 
+async function downloadPdfium(autoTriggered: boolean): Promise<void> {
+  if (state.busy || state.env?.pdfium.available) {
+    return;
+  }
+
+  clearToast();
+  state.busy = true;
+  syncButtons();
+  pdfiumBadge.className = "badge badge-warn";
+  pdfiumBadge.textContent = "Downloading PDFium...";
+  pdfiumDetail.textContent = "Fetching latest release from bblanchon/pdfium-binaries...";
+  downloadProgressWrap.classList.remove("hidden");
+  downloadProgressText.textContent = "Downloading PDFium...";
+  downloadProgressBar.style.width = "0%";
+  downloadProgressPct.textContent = "0%";
+
+  try {
+    const pdfium = await invoke<PdfiumStatus>("download_pdfium");
+    if (state.env) {
+      applyEnvironment({ ...state.env, pdfium });
+    } else {
+      await refreshEnvironment();
+    }
+    showToast("PDFium downloaded from bblanchon/pdfium-binaries and ready.", "info");
+  } catch (err) {
+    if (state.env) {
+      applyEnvironment(state.env);
+    }
+    const prefix = autoTriggered ? "Automatic PDFium download failed" : "PDFium download failed";
+    showToast(
+      `${prefix}: ${String(err)}. Click 'Download PDFium' to retry or 'Locate PDFium' to pick a local binary.`
+    );
+  } finally {
+    state.busy = false;
+    downloadProgressWrap.classList.add("hidden");
+    syncButtons();
+  }
+}
+
 async function setupListeners(): Promise<void> {
+  await listen<PdfiumDownloadProgressEvent>("pdfium-download-progress", (event) => {
+    const p = event.payload;
+    downloadProgressWrap.classList.remove("hidden");
+    if (p.stage === "extracting") {
+      downloadProgressText.textContent = `Extracting ${p.libraryFilename} from ${p.assetName}...`;
+      downloadProgressPct.textContent = "100%";
+      downloadProgressBar.style.width = "100%";
+    } else if (p.totalBytes && p.totalBytes > 0) {
+      const pct = Math.min(100, Math.round((p.bytesDownloaded / p.totalBytes) * 100));
+      downloadProgressText.textContent = `Downloading ${p.assetName} (${formatMegabytes(p.bytesDownloaded)} / ${formatMegabytes(p.totalBytes)})`;
+      downloadProgressPct.textContent = `${pct}%`;
+      downloadProgressBar.style.width = `${pct}%`;
+    } else {
+      downloadProgressText.textContent = `Downloading ${p.assetName} (${formatMegabytes(p.bytesDownloaded)})`;
+      downloadProgressPct.textContent = "...";
+      downloadProgressBar.style.width = "35%";
+    }
+  });
+
   await listen<ModelDownloadProgressEvent>("model-download-progress", (event) => {
     const p = event.payload;
     downloadProgressWrap.classList.remove("hidden");
@@ -373,6 +447,7 @@ async function setupListeners(): Promise<void> {
     const res = event.payload;
     state.busy = false;
     state.lastOutputDir = res.outputDir;
+    downloadProgressWrap.classList.add("hidden");
 
     if (res.cancelled) {
       progressSummary.textContent = "Cancelled";
@@ -386,6 +461,9 @@ async function setupListeners(): Promise<void> {
       );
     }
 
+    if (!state.env?.pdfium.available) {
+      void refreshEnvironment();
+    }
     renderQueue();
   });
 
@@ -411,6 +489,10 @@ function wireControls(): void {
 
   languageSelect.addEventListener("change", () => {
     void refreshEnvironment();
+  });
+
+  downloadPdfiumBtn.addEventListener("click", () => {
+    void downloadPdfium(false);
   });
 
   locatePdfiumBtn.addEventListener("click", async () => {
@@ -569,6 +651,10 @@ async function init(): Promise<void> {
   try {
     await setupListeners();
     await refreshEnvironment();
+    if (state.env && !state.env.pdfium.available && !state.pdfiumAutoAttempted) {
+      state.pdfiumAutoAttempted = true;
+      await downloadPdfium(true);
+    }
   } catch (err) {
     showToast(`Tauri IPC unavailable (${String(err)}). Launch via Tauri desktop shell.`);
   }

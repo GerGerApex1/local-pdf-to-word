@@ -54,24 +54,22 @@ Exact versions verified in `Cargo.lock` (`rustc 1.100.0`, `cargo 1.100.0` on Win
 
 ## System Prerequisites
 
-### 1. PDFium Shared Library (Runtime Required)
+### 1. PDFium Shared Library (Auto-Downloaded at Runtime)
 
-`pdfium-render` dynamically loads the PDFium shared library at runtime so the app can start cleanly and show a setup prompt if PDFium is missing.
-
-Download the precompiled binary archive for your OS from [bblanchon/pdfium-binaries releases](https://github.com/bblanchon/pdfium-binaries/releases):
+`pdfium-render` dynamically loads the PDFium shared library at runtime. If PDFium is not already installed locally, the application **automatically downloads and extracts** the matching platform release archive from [bblanchon/pdfium-binaries releases](https://github.com/bblanchon/pdfium-binaries/releases) into the OS local app-data cache (`.../pdfium/`):
 
 | OS / Arch | Archive | Shared Library |
 | --- | --- | --- |
-| Windows (`x64`) | `pdfium-win-x64.tgz` | `bin/pdfium.dll` |
+| Windows (`x64` / `arm64` / `x86`) | `pdfium-win-x64.tgz` (etc.) | `bin/pdfium.dll` |
 | macOS (`Apple Silicon`) | `pdfium-mac-arm64.tgz` | `lib/libpdfium.dylib` |
 | macOS (`Intel x64`) | `pdfium-mac-x64.tgz` | `lib/libpdfium.dylib` |
-| Linux (`x64`) | `pdfium-linux-x64.tgz` | `lib/libpdfium.so` |
+| Linux (`x64` / `arm64` / `musl`) | `pdfium-linux-x64.tgz` (etc.) | `lib/libpdfium.so` |
 
-**Planned runtime discovery order (Phase 2):**
-1. User-configured path saved in app settings (via UI file picker)
+**Runtime discovery order:**
+1. User-configured path saved in app settings (via UI `Locate PDFium` file picker)
 2. `PDFIUM_LIB_PATH` environment variable
 3. Same directory as the application executable
-4. OS app-data directory (`directories::ProjectDirs`)
+4. OS app-data directory (`directories::ProjectDirs`, including the auto-downloaded `pdfium/` subfolder)
 5. Default OS shared library search path (`PATH`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`)
 
 ### 2. ONNX Runtime & PaddleOCR PP-OCRv5/v6 Models
@@ -137,6 +135,6 @@ On Windows, installers are output to:
 
 ### GitHub Actions Workflows
 
-- **CI (`.github/workflows/ci.yml`):** Runs on pushes and pull requests to `main`. Checks frontend TypeScript/Vite build on Ubuntu and runs `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` across `ubuntu-latest`, `windows-latest`, and `macos-latest`.
-- **Release (`.github/workflows/release.yml`):** Triggered on `v*` tags (or manual dispatch) to build platform installers via `tauri-apps/tauri-action@v0` and attach them to a draft GitHub Release.
+- **CI (`.github/workflows/ci.yml`):** Runs on pushes and pull requests to `main`. Checks frontend TypeScript/Vite build on Ubuntu, runs `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` across `ubuntu-latest`, `windows-latest`, and `macos-latest`, then builds the native installers and uploads them as workflow artifacts (`installers-<os>`).
+- **Release (`.github/workflows/release.yml`):** Triggered on `v*` tags (or manual dispatch) to build platform installers via `tauri-apps/tauri-action@v0`, attach them to a draft GitHub Release, and upload them as workflow artifacts (`release-installers-<os>`).
 - **Dependabot (`.github/dependabot.yml`):** Weekly update checks for Cargo, npm (`crates/app/ui`), and GitHub Actions.
