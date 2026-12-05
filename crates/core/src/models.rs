@@ -381,6 +381,7 @@ impl ModelManager {
         let total_files = specs.len();
 
         let client = reqwest::Client::builder()
+            .user_agent(concat!("local-pdf-to-word/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(600))
             .build()
