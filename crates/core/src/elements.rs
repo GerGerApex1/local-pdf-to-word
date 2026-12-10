@@ -73,7 +73,12 @@ impl RectPt {
 
     #[must_use]
     pub fn from_min_max(x_min: f32, y_min: f32, x_max: f32, y_max: f32) -> Self {
-        Self::new(x_min, y_min, (x_max - x_min).max(0.0), (y_max - y_min).max(0.0))
+        Self::new(
+            x_min,
+            y_min,
+            (x_max - x_min).max(0.0),
+            (y_max - y_min).max(0.0),
+        )
     }
 
     #[must_use]
@@ -514,11 +519,7 @@ pub fn normalize_pdf_font_name(raw: &str) -> (String, bool, bool) {
     let italic = lower.contains("italic") || lower.contains("oblique") || lower.ends_with("-it");
 
     // Take base family name before style suffix after '-' or ','
-    let base = stripped
-        .split([',', '-'])
-        .next()
-        .unwrap_or(stripped)
-        .trim();
+    let base = stripped.split([',', '-']).next().unwrap_or(stripped).trim();
 
     let mapped = match base.to_ascii_lowercase().as_str() {
         "" => "Calibri",

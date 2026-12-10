@@ -121,9 +121,8 @@ fn write_rich_docx(pages: &[PageLayout], output_path: &Path) -> CoreResult<()> {
     for (idx, page) in pages.iter().enumerate() {
         let (cur_w, cur_h) = page_dims[idx];
         let next_dims = page_dims.get(idx + 1).copied();
-        let next_differs = next_dims.is_some_and(|(nw, nh)| {
-            (nw - cur_w).abs() > 1.0 || (nh - cur_h).abs() > 1.0
-        });
+        let next_differs =
+            next_dims.is_some_and(|(nw, nh)| (nw - cur_w).abs() > 1.0 || (nh - cur_h).abs() > 1.0);
 
         if idx > 0 {
             let (prev_w, prev_h) = page_dims[idx - 1];
@@ -171,18 +170,20 @@ fn write_rich_docx(pages: &[PageLayout], output_path: &Path) -> CoreResult<()> {
     let mut zip = ZipWriter::new(writer);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    let write_entry = |zip: &mut ZipWriter<BufWriter<File>>,
-                       name: &str,
-                       bytes: &[u8]|
-     -> CoreResult<()> {
-        zip.start_file(name, options)
-            .map_err(|e| CoreError::DocxWriteFailed(e.to_string()))?;
-        zip.write_all(bytes)
-            .map_err(|e| CoreError::DocxWriteFailed(e.to_string()))?;
-        Ok(())
-    };
+    let write_entry =
+        |zip: &mut ZipWriter<BufWriter<File>>, name: &str, bytes: &[u8]| -> CoreResult<()> {
+            zip.start_file(name, options)
+                .map_err(|e| CoreError::DocxWriteFailed(e.to_string()))?;
+            zip.write_all(bytes)
+                .map_err(|e| CoreError::DocxWriteFailed(e.to_string()))?;
+            Ok(())
+        };
 
-    write_entry(&mut zip, "[Content_Types].xml", content_types_xml().as_bytes())?;
+    write_entry(
+        &mut zip,
+        "[Content_Types].xml",
+        content_types_xml().as_bytes(),
+    )?;
     write_entry(&mut zip, "_rels/.rels", root_rels_xml().as_bytes())?;
     write_entry(
         &mut zip,

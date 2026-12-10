@@ -1160,8 +1160,8 @@ impl<'doc, 'page, 'ctx> PageExtractContext<'doc, 'page, 'ctx> {
             return None;
         }
 
-        let cropped = image::imageops::crop_imm(self.rendered_page, x0, y0, x1 - x0, y1 - y0)
-            .to_image();
+        let cropped =
+            image::imageops::crop_imm(self.rendered_page, x0, y0, x1 - x0, y1 - y0).to_image();
         Some(DynamicImage::ImageRgb8(cropped))
     }
 }
@@ -1181,10 +1181,7 @@ fn compose_matrix(child: PdfMatrix, parent: PdfMatrix) -> PdfMatrix {
 }
 
 fn apply_matrix(m: PdfMatrix, x: f32, y: f32) -> (f32, f32) {
-    (
-        m.a() * x + m.c() * y + m.e(),
-        m.b() * x + m.d() * y + m.f(),
-    )
+    (m.a() * x + m.c() * y + m.e(), m.b() * x + m.d() * y + m.f())
 }
 
 fn matrix_average_scale(m: PdfMatrix) -> f32 {

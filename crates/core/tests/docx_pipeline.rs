@@ -420,16 +420,37 @@ fn writes_editable_shapes_lines_pictures_and_textboxes_to_docx() {
         .read_to_string(&mut doc_xml)
         .expect("read document.xml");
 
-    assert!(doc_xml.contains(r#"prst="rect""#), "missing rectangle shape");
+    assert!(
+        doc_xml.contains(r#"prst="rect""#),
+        "missing rectangle shape"
+    );
     assert!(doc_xml.contains(r#"prst="line""#), "missing line shape");
-    assert!(doc_xml.contains("<a:custGeom>"), "missing custom freeform geometry");
-    assert!(doc_xml.contains("<a:cubicBezTo>"), "missing cubic bezier curve");
-    assert!(doc_xml.contains(r#"<a:prstDash val="dash"/>"#), "missing dash style");
+    assert!(
+        doc_xml.contains("<a:custGeom>"),
+        "missing custom freeform geometry"
+    );
+    assert!(
+        doc_xml.contains("<a:cubicBezTo>"),
+        "missing cubic bezier curve"
+    );
+    assert!(
+        doc_xml.contains(r#"<a:prstDash val="dash"/>"#),
+        "missing dash style"
+    );
     assert!(doc_xml.contains("<pic:pic>"), "missing embedded picture");
     assert!(doc_xml.contains(r#"txBox="1""#), "missing editable textbox");
-    assert!(doc_xml.contains("Editable Title &amp; Diagram"), "missing XML-escaped text");
-    assert!(doc_xml.contains("Landscape Page Two"), "missing page 2 text");
-    assert!(doc_xml.contains(r#"w:orient="landscape""#), "missing landscape page orientation");
+    assert!(
+        doc_xml.contains("Editable Title &amp; Diagram"),
+        "missing XML-escaped text"
+    );
+    assert!(
+        doc_xml.contains("Landscape Page Two"),
+        "missing page 2 text"
+    );
+    assert!(
+        doc_xml.contains(r#"w:orient="landscape""#),
+        "missing landscape page orientation"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -509,9 +530,18 @@ fn extracts_vector_shapes_lines_and_text_from_pdf_end_to_end() {
         .read_to_string(&mut doc_xml)
         .expect("read xml");
 
-    assert!(doc_xml.contains(r#"prst="rect""#), "expected extracted rectangle in DOCX");
-    assert!(doc_xml.contains(r#"prst="line""#), "expected extracted line in DOCX");
-    assert!(doc_xml.contains("Vector Shapes Heading"), "expected native PDF text in DOCX");
+    assert!(
+        doc_xml.contains(r#"prst="rect""#),
+        "expected extracted rectangle in DOCX"
+    );
+    assert!(
+        doc_xml.contains(r#"prst="line""#),
+        "expected extracted line in DOCX"
+    );
+    assert!(
+        doc_xml.contains("Vector Shapes Heading"),
+        "expected native PDF text in DOCX"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
