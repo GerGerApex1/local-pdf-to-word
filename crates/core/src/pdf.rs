@@ -13,13 +13,18 @@ use directories::ProjectDirs;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use image::imageops::FilterType;
-use image::{ImageFormat, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage};
 use pdfium_render::prelude::*;
 use serde::Serialize;
 use tar::Archive;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::elements::{
+    group_text_fragments_into_boxes, normalize_pdf_font_name, DashStyle, ImageElement, LineCap,
+    LineJoin, PageContent, PageElement, PathCommand, RawTextFragment, RectPt, RgbaColor,
+    VectorShape,
+};
 use crate::error::{CoreError, CoreResult};
 
 /// Environment variable allowing users or packagers to specify a custom PDFium library path.
@@ -649,6 +654,560 @@ impl PdfRenderer {
             })?;
 
         Ok(dyn_img.to_rgb8())
+    }
+
+    /// Renders a single 1-based page at `dpi` AND extracts all native editable PDF elements
+    /// (vector shapes, lines, pictures, shadings, and formatted text) in paint order.
+    pub fn render_and_extract_page(
+        &self,
+        pdf_path: &Path,
+        page_number_1based: usize,
+        dpi: u32,
+    ) -> CoreResult<(RgbImage, PageContent)> {
+        if page_number_1based == 0 {
+            return Err(CoreError::PdfRenderFailed {
+                page: page_number_1based,
+                message: "Page numbers are 1-based".to_string(),
+            });
+        }
+
+        let document = self
+            .pdfium
+            .load_pdf_from_file(pdf_path, None)
+            .map_err(|err| CoreError::PdfLoadFailed(format!("{}: {err}", pdf_path.display())))?;
+
+        let total_pages = usize::try_from(document.pages().len()).map_err(|_| {
+            CoreError::PdfLoadFailed("PDF reported negative page count".to_string())
+        })?;
+        if page_number_1based > total_pages {
+            return Err(CoreError::PdfRenderFailed {
+                page: page_number_1based,
+                message: format!(
+                    "Page {page_number_1based} is out of bounds (total pages: {total_pages})"
+                ),
+            });
+        }
+
+        let page_index = PdfPageIndex::try_from(page_number_1based - 1).map_err(|_| {
+            CoreError::PdfRenderFailed {
+                page: page_number_1based,
+                message: "Page index exceeds PDFium page index range".to_string(),
+            }
+        })?;
+
+        let page = document
+            .pages()
+            .get(page_index)
+            .map_err(|err| CoreError::PdfRenderFailed {
+                page: page_number_1based,
+                message: err.to_string(),
+            })?;
+
+        let page_width_pt = page.width().value.max(1.0);
+        let page_height_pt = page.height().value.max(1.0);
+
+        let scale = (dpi.max(72) as f32) / 72.0;
+        let render_config = PdfRenderConfig::new().scale_page_by_factor(scale);
+        let bitmap =
+            page.render_with_config(&render_config)
+                .map_err(|err| CoreError::PdfRenderFailed {
+                    page: page_number_1based,
+                    message: err.to_string(),
+                })?;
+
+        let dyn_img = bitmap
+            .as_image()
+            .map_err(|err| CoreError::PdfRenderFailed {
+                page: page_number_1based,
+                message: format!("Bitmap conversion failed: {err}"),
+            })?;
+        let rgb_image = dyn_img.to_rgb8();
+
+        let mut elements;
+        let text_fragments;
+        {
+            let text_page = page.text().ok();
+            let mut ctx = PageExtractContext {
+                document: &document,
+                text_page: text_page.as_ref(),
+                rendered_page: &rgb_image,
+                page_width_pt,
+                page_height_pt,
+                next_z: 0,
+                elements: Vec::new(),
+                text_fragments: Vec::new(),
+            };
+
+            for object in page.objects().iter() {
+                ctx.extract_object(&object, PdfMatrix::IDENTITY, 0);
+            }
+
+            elements = ctx.elements;
+            text_fragments = ctx.text_fragments;
+        }
+
+        let grouped_text = group_text_fragments_into_boxes(text_fragments);
+        for tb in grouped_text {
+            elements.push(PageElement::TextBox(tb));
+        }
+
+        let mut content = PageContent {
+            page_number: page_number_1based,
+            width_pt: page_width_pt,
+            height_pt: page_height_pt,
+            elements,
+            used_ocr: false,
+        };
+        content.sort_by_z_order();
+
+        Ok((rgb_image, content))
+    }
+}
+
+struct PageExtractContext<'doc, 'page, 'ctx> {
+    document: &'ctx PdfDocument<'doc>,
+    text_page: Option<&'ctx PdfPageText<'page>>,
+    rendered_page: &'ctx RgbImage,
+    page_width_pt: f32,
+    page_height_pt: f32,
+    next_z: usize,
+    elements: Vec<PageElement>,
+    text_fragments: Vec<RawTextFragment>,
+}
+
+impl<'doc, 'page, 'ctx> PageExtractContext<'doc, 'page, 'ctx> {
+    fn alloc_z(&mut self) -> usize {
+        let z = self.next_z;
+        self.next_z += 1;
+        z
+    }
+
+    fn pdf_to_top_left(&self, x_pdf: f32, y_pdf: f32) -> (f32, f32) {
+        (x_pdf, self.page_height_pt - y_pdf)
+    }
+
+    fn rect_from_pdf_bounds(&self, quad: PdfQuadPoints, parent_matrix: PdfMatrix) -> RectPt {
+        let rect = quad.to_rect();
+        let corners = [
+            (rect.left().value, rect.bottom().value),
+            (rect.right().value, rect.bottom().value),
+            (rect.right().value, rect.top().value),
+            (rect.left().value, rect.top().value),
+        ];
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for (cx, cy) in corners {
+            let (tx, ty) = apply_matrix(parent_matrix, cx, cy);
+            let (px, py) = self.pdf_to_top_left(tx, ty);
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+
+        if !min_x.is_finite() || !min_y.is_finite() {
+            return RectPt::new(0.0, 0.0, 0.0, 0.0);
+        }
+        RectPt::from_min_max(min_x, min_y, max_x, max_y)
+    }
+
+    fn extract_object(&mut self, object: &PdfPageObject<'_>, parent_matrix: PdfMatrix, depth: u8) {
+        if depth > 12 {
+            return;
+        }
+
+        match object {
+            PdfPageObject::Path(path) => self.extract_path(path, parent_matrix),
+            PdfPageObject::Image(image) => self.extract_image(image, parent_matrix),
+            PdfPageObject::Text(text) => self.extract_text(text, parent_matrix),
+            PdfPageObject::Shading(shading) => self.extract_shading(shading, parent_matrix),
+            PdfPageObject::XObjectForm(form) => {
+                let form_matrix = form.matrix().unwrap_or(PdfMatrix::IDENTITY);
+                let combined = compose_matrix(form_matrix, parent_matrix);
+                for child in form.iter() {
+                    self.extract_object(&child, combined, depth + 1);
+                }
+            }
+            PdfPageObject::Unsupported(_) => {}
+        }
+    }
+
+    fn extract_path(&mut self, path: &PdfPagePathObject<'_>, parent_matrix: PdfMatrix) {
+        let fill_mode = path.fill_mode().unwrap_or(PdfPathFillMode::None);
+        let is_filled = fill_mode != PdfPathFillMode::None;
+        let is_stroked = path.is_stroked().unwrap_or(false);
+
+        if !is_filled && !is_stroked {
+            return;
+        }
+
+        let fill = if is_filled {
+            path.fill_color()
+                .ok()
+                .map(pdf_color_to_rgba)
+                .filter(|c| c.a > 0)
+        } else {
+            None
+        };
+
+        let stroke = if is_stroked {
+            path.stroke_color()
+                .ok()
+                .map(pdf_color_to_rgba)
+                .filter(|c| c.a > 0)
+        } else {
+            None
+        };
+
+        if fill.is_none() && stroke.is_none() {
+            return;
+        }
+
+        let obj_matrix = path.matrix().unwrap_or(PdfMatrix::IDENTITY);
+        let combined = compose_matrix(obj_matrix, parent_matrix);
+
+        let mut commands = Vec::new();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        let mut record_pt = |x: f32, y: f32| {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        };
+
+        let mut pending_beziers: Vec<(f32, f32)> = Vec::with_capacity(3);
+        for seg in path.segments().iter() {
+            let (raw_x, raw_y) = seg.point();
+            let (tx, ty) = apply_matrix(combined, raw_x.value, raw_y.value);
+            let (px, py) = self.pdf_to_top_left(tx, ty);
+            let is_close = seg.is_close();
+
+            match seg.segment_type() {
+                PdfPathSegmentType::MoveTo => {
+                    pending_beziers.clear();
+                    record_pt(px, py);
+                    commands.push(PathCommand::MoveTo { x: px, y: py });
+                }
+                PdfPathSegmentType::LineTo => {
+                    pending_beziers.clear();
+                    record_pt(px, py);
+                    commands.push(PathCommand::LineTo { x: px, y: py });
+                }
+                PdfPathSegmentType::BezierTo => {
+                    record_pt(px, py);
+                    pending_beziers.push((px, py));
+                    if pending_beziers.len() == 3 {
+                        let (cx1, cy1) = pending_beziers[0];
+                        let (cx2, cy2) = pending_beziers[1];
+                        let (ex, ey) = pending_beziers[2];
+                        commands.push(PathCommand::CubicTo {
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                            x: ex,
+                            y: ey,
+                        });
+                        pending_beziers.clear();
+                    }
+                }
+                PdfPathSegmentType::Unknown => {}
+            }
+
+            if is_close {
+                commands.push(PathCommand::Close);
+            }
+        }
+
+        if commands.len() < 2 {
+            return;
+        }
+
+        let bounds = if min_x.is_finite() && min_y.is_finite() {
+            RectPt::from_min_max(min_x, min_y, max_x, max_y)
+        } else if let Ok(b) = path.bounds() {
+            self.rect_from_pdf_bounds(b, parent_matrix)
+        } else {
+            return;
+        };
+
+        // Ignore degenerate zero-extent dots or off-page artifacts
+        if bounds.width < 0.2 && bounds.height < 0.2 {
+            return;
+        }
+        if bounds.right() < -2.0
+            || bounds.bottom() < -2.0
+            || bounds.x > self.page_width_pt + 2.0
+            || bounds.y > self.page_height_pt + 2.0
+        {
+            return;
+        }
+
+        // Skip redundant opaque-white full-page background rectangles (Word pages are already white)
+        let page_area = (self.page_width_pt * self.page_height_pt).max(1.0);
+        if stroke.is_none()
+            && fill.is_some_and(RgbaColor::is_opaque_white)
+            && (bounds.area() / page_area) >= 0.96
+        {
+            return;
+        }
+
+        let matrix_scale = matrix_average_scale(combined).max(0.01);
+        let raw_stroke_w = path.stroke_width().map(|w| w.value).unwrap_or(1.0);
+        let stroke_width_pt = if stroke.is_some() {
+            (raw_stroke_w * matrix_scale).clamp(0.25, 72.0)
+        } else {
+            0.0
+        };
+
+        let line_cap = match path.line_cap().ok() {
+            Some(PdfPageObjectLineCap::Round) => LineCap::Round,
+            Some(PdfPageObjectLineCap::Square) => LineCap::Square,
+            _ => LineCap::Butt,
+        };
+        let line_join = match path.line_join().ok() {
+            Some(PdfPageObjectLineJoin::Round) => LineJoin::Round,
+            Some(PdfPageObjectLineJoin::Bevel) => LineJoin::Bevel,
+            _ => LineJoin::Miter,
+        };
+        let dash = classify_dash_array(path.dash_array().ok().as_deref());
+
+        let z_index = self.alloc_z();
+        self.elements.push(PageElement::Shape(VectorShape {
+            bounds,
+            commands,
+            fill,
+            stroke,
+            stroke_width_pt,
+            line_cap,
+            line_join,
+            dash,
+            z_index,
+        }));
+    }
+
+    fn extract_image(&mut self, image: &PdfPageImageObject<'_>, parent_matrix: PdfMatrix) {
+        let Ok(raw_bounds) = image.bounds() else {
+            return;
+        };
+        let bounds = self.rect_from_pdf_bounds(raw_bounds, parent_matrix);
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        if bounds.right() < 0.0
+            || bounds.bottom() < 0.0
+            || bounds.x > self.page_width_pt
+            || bounds.y > self.page_height_pt
+        {
+            return;
+        }
+
+        let dyn_img: Option<DynamicImage> = image
+            .get_processed_image(self.document)
+            .ok()
+            .or_else(|| self.crop_from_rendered_page(bounds));
+
+        let Some(dyn_img) = dyn_img else {
+            return;
+        };
+        let (pw, ph) = dyn_img.dimensions();
+        if pw == 0 || ph == 0 {
+            return;
+        }
+
+        let mut png_bytes = Cursor::new(Vec::new());
+        if dyn_img.write_to(&mut png_bytes, ImageFormat::Png).is_err() {
+            return;
+        }
+
+        let z_index = self.alloc_z();
+        self.elements.push(PageElement::Image(ImageElement {
+            bounds,
+            png_bytes: png_bytes.into_inner(),
+            pixel_width: pw,
+            pixel_height: ph,
+            z_index,
+        }));
+    }
+
+    fn extract_shading(&mut self, shading: &PdfPageShadingObject<'_>, parent_matrix: PdfMatrix) {
+        let Ok(raw_bounds) = shading.bounds() else {
+            return;
+        };
+        let bounds = self.rect_from_pdf_bounds(raw_bounds, parent_matrix);
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+
+        let Some(dyn_img) = self.crop_from_rendered_page(bounds) else {
+            return;
+        };
+        let (pw, ph) = dyn_img.dimensions();
+        let mut png_bytes = Cursor::new(Vec::new());
+        if dyn_img.write_to(&mut png_bytes, ImageFormat::Png).is_err() {
+            return;
+        }
+
+        let z_index = self.alloc_z();
+        self.elements.push(PageElement::Image(ImageElement {
+            bounds,
+            png_bytes: png_bytes.into_inner(),
+            pixel_width: pw,
+            pixel_height: ph,
+            z_index,
+        }));
+    }
+
+    fn extract_text(&mut self, text_obj: &PdfPageTextObject<'_>, parent_matrix: PdfMatrix) {
+        if !text_obj.is_visible() {
+            return;
+        }
+
+        let raw_text = self
+            .text_page
+            .map(|tp| tp.for_object(text_obj))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| text_obj.text());
+
+        if raw_text.trim().is_empty() {
+            return;
+        }
+
+        let Ok(raw_bounds) = text_obj.bounds() else {
+            return;
+        };
+        let bounds = self.rect_from_pdf_bounds(raw_bounds, parent_matrix);
+        if bounds.width <= 0.1 || bounds.height <= 0.1 {
+            return;
+        }
+
+        let font = text_obj.font();
+        let raw_font_name = {
+            let fam = font.family();
+            if fam.is_empty() {
+                "Calibri".to_string()
+            } else {
+                fam
+            }
+        };
+        let (font_family, name_bold, name_italic) = normalize_pdf_font_name(&raw_font_name);
+
+        let weight_bold = matches!(
+            font.weight().ok(),
+            Some(
+                PdfFontWeight::Weight600
+                    | PdfFontWeight::Weight700Bold
+                    | PdfFontWeight::Weight800
+                    | PdfFontWeight::Weight900
+            )
+        ) || matches!(font.weight().ok(), Some(PdfFontWeight::Custom(w)) if w >= 600);
+        let bold = name_bold || weight_bold;
+
+        let angle_italic = font.italic_angle().map(|a| a != 0).unwrap_or(false);
+        let italic = name_italic || angle_italic;
+
+        let parent_scale = matrix_average_scale(parent_matrix).max(0.01);
+        let scaled_pt = (text_obj.scaled_font_size().value * parent_scale).abs();
+        let font_size_pt = if scaled_pt >= 1.0 {
+            scaled_pt.clamp(4.0, 200.0)
+        } else {
+            (bounds.height * 0.85).clamp(6.0, 200.0)
+        };
+
+        let color = text_obj
+            .fill_color()
+            .ok()
+            .map(pdf_color_to_rgba)
+            .unwrap_or(RgbaColor::BLACK);
+
+        let z_index = self.alloc_z();
+        self.text_fragments.push(RawTextFragment {
+            bounds,
+            text: raw_text,
+            font_family,
+            font_size_pt,
+            bold,
+            italic,
+            color,
+            z_index,
+        });
+    }
+
+    fn crop_from_rendered_page(&self, bounds: RectPt) -> Option<DynamicImage> {
+        let img_w = self.rendered_page.width();
+        let img_h = self.rendered_page.height();
+        if img_w == 0 || img_h == 0 {
+            return None;
+        }
+
+        let sx = img_w as f32 / self.page_width_pt.max(1.0);
+        let sy = img_h as f32 / self.page_height_pt.max(1.0);
+
+        let x0 = (bounds.x * sx).floor().clamp(0.0, (img_w - 1) as f32) as u32;
+        let y0 = (bounds.y * sy).floor().clamp(0.0, (img_h - 1) as f32) as u32;
+        let x1 = (bounds.right() * sx).ceil().clamp(0.0, img_w as f32) as u32;
+        let y1 = (bounds.bottom() * sy).ceil().clamp(0.0, img_h as f32) as u32;
+
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+
+        let cropped = image::imageops::crop_imm(self.rendered_page, x0, y0, x1 - x0, y1 - y0)
+            .to_image();
+        Some(DynamicImage::ImageRgb8(cropped))
+    }
+}
+
+fn pdf_color_to_rgba(c: PdfColor) -> RgbaColor {
+    RgbaColor::new(c.red(), c.green(), c.blue(), c.alpha())
+}
+
+fn compose_matrix(child: PdfMatrix, parent: PdfMatrix) -> PdfMatrix {
+    let a = child.a() * parent.a() + child.b() * parent.c();
+    let b = child.a() * parent.b() + child.b() * parent.d();
+    let c = child.c() * parent.a() + child.d() * parent.c();
+    let d = child.c() * parent.b() + child.d() * parent.d();
+    let e = child.e() * parent.a() + child.f() * parent.c() + parent.e();
+    let f = child.e() * parent.b() + child.f() * parent.d() + parent.f();
+    PdfMatrix::new(a, b, c, d, e, f)
+}
+
+fn apply_matrix(m: PdfMatrix, x: f32, y: f32) -> (f32, f32) {
+    (
+        m.a() * x + m.c() * y + m.e(),
+        m.b() * x + m.d() * y + m.f(),
+    )
+}
+
+fn matrix_average_scale(m: PdfMatrix) -> f32 {
+    let sx = m.a().hypot(m.b());
+    let sy = m.c().hypot(m.d());
+    (sx + sy) * 0.5
+}
+
+fn classify_dash_array(dashes: Option<&[PdfPoints]>) -> DashStyle {
+    let Some(arr) = dashes else {
+        return DashStyle::Solid;
+    };
+    if arr.is_empty() {
+        return DashStyle::Solid;
+    }
+    if arr.len() >= 4 {
+        return DashStyle::DashDot;
+    }
+    let first = arr[0].value;
+    if first <= 1.5 {
+        DashStyle::Dot
+    } else {
+        DashStyle::Dash
     }
 }
 

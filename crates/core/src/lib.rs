@@ -1,6 +1,7 @@
 //! Reusable PDF-to-Word conversion pipeline backed by PDFium, PaddleOCR ONNX, and `docx-rs`.
 
 pub mod docx_writer;
+pub mod elements;
 pub mod error;
 pub mod layout;
 pub mod models;
@@ -14,6 +15,10 @@ use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+pub use elements::{
+    DashStyle, ImageElement, LineCap, LineJoin, PageContent, PageElement, PathCommand,
+    PositionedTextBox, RectPt, RgbaColor, ShapeGeometryKind, TextLine, TextSpan, VectorShape,
+};
 pub use error::{CoreError, CoreResult};
 pub use layout::{reconstruct_page_layout, BlockKind, PageLayout, TextBlock};
 pub use models::{
@@ -145,7 +150,8 @@ where
             total: total_selected,
         });
 
-        let rgb_image = renderer.render_page(&config.input_pdf, page_number, config.dpi)?;
+        let (rgb_image, mut page_content) =
+            renderer.render_and_extract_page(&config.input_pdf, page_number, config.dpi)?;
 
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -160,19 +166,69 @@ where
             None
         };
 
-        let boxes = engine.recognize(&rgb_image).map_err(|err| match err {
-            CoreError::OcrInferenceFailed { message, .. } => CoreError::OcrInferenceFailed {
-                page: page_number,
-                message,
-            },
-            other => other,
-        })?;
+        let img_width = rgb_image.width() as f32;
+        let img_height = rgb_image.height() as f32;
 
-        let page_width = rgb_image.width() as f32;
-        // Release the full-resolution page buffer before starting the next page.
-        drop(rgb_image);
+        let page_layout = if page_content.has_text() {
+            // Digital PDF page: native text + vector shapes + lines + pictures extracted directly.
+            drop(rgb_image);
 
-        let page_layout = reconstruct_page_layout(page_number, &boxes, page_width);
+            let native_boxes = text_boxes_from_page_content(&page_content);
+            let mut layout =
+                reconstruct_page_layout(page_number, &native_boxes, page_content.width_pt);
+            let (shapes, images, text_boxes) = page_content.element_counts();
+            on_event(ConversionEvent::Log {
+                message: format!(
+                    "Page {page_number}: extracted {shapes} shape(s), {images} picture(s), {text_boxes} editable text box(es)"
+                ),
+            });
+            layout.elements = Some(page_content);
+            layout
+        } else {
+            // Scanned or outlined-text page: run PaddleOCR.
+            let boxes = engine.recognize(&rgb_image).map_err(|err| match err {
+                CoreError::OcrInferenceFailed { message, .. } => CoreError::OcrInferenceFailed {
+                    page: page_number,
+                    message,
+                },
+                other => other,
+            })?;
+            // Release the full-resolution page buffer before starting the next page.
+            drop(rgb_image);
+
+            let mut layout = reconstruct_page_layout(page_number, &boxes, img_width);
+
+            if !page_content.elements.is_empty() && !page_content.is_pure_full_page_scan() {
+                // Keep extracted shapes/images and overlay OCR text as editable positioned text boxes.
+                let next_z = page_content
+                    .elements
+                    .iter()
+                    .map(PageElement::z_index)
+                    .max()
+                    .map_or(0, |z| z + 1);
+                let ocr_frags = ocr_boxes_to_raw_fragments(
+                    &boxes,
+                    img_width,
+                    img_height,
+                    page_content.width_pt,
+                    page_content.height_pt,
+                    next_z,
+                );
+                for tb in elements::group_text_fragments_into_boxes(ocr_frags) {
+                    page_content.elements.push(PageElement::TextBox(tb));
+                }
+                page_content.used_ocr = true;
+                page_content.sort_by_z_order();
+                let (shapes, images, text_boxes) = page_content.element_counts();
+                on_event(ConversionEvent::Log {
+                    message: format!(
+                        "Page {page_number}: extracted {shapes} shape(s), {images} picture(s), {text_boxes} OCR text box(es)"
+                    ),
+                });
+                layout.elements = Some(page_content);
+            }
+            layout
+        };
 
         on_event(ConversionEvent::PageCompleted {
             page_number,
@@ -232,6 +288,67 @@ where
 
     docx_writer::write_docx(&layouts, output_docx)?;
     Ok(layouts)
+}
+
+fn text_boxes_from_page_content(content: &PageContent) -> Vec<TextBox> {
+    let mut out = Vec::new();
+    for el in &content.elements {
+        if let PageElement::TextBox(tb) = el {
+            for line in &tb.lines {
+                let text = line.plain_text();
+                if !text.trim().is_empty() {
+                    out.push(TextBox {
+                        bbox: BoundingBox::new(
+                            line.bounds.x,
+                            line.bounds.y,
+                            line.bounds.right(),
+                            line.bounds.bottom(),
+                        ),
+                        text,
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ocr_boxes_to_raw_fragments(
+    boxes: &[TextBox],
+    img_width: f32,
+    img_height: f32,
+    page_width_pt: f32,
+    page_height_pt: f32,
+    start_z: usize,
+) -> Vec<elements::RawTextFragment> {
+    let sx = page_width_pt / img_width.max(1.0);
+    let sy = page_height_pt / img_height.max(1.0);
+
+    boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.text.trim().is_empty())
+        .map(|(i, b)| {
+            let bounds = RectPt::from_min_max(
+                b.bbox.x_min * sx,
+                b.bbox.y_min * sy,
+                b.bbox.x_max * sx,
+                b.bbox.y_max * sy,
+            );
+            let font_size_pt = (bounds.height * 0.85).clamp(7.0, 120.0);
+            elements::RawTextFragment {
+                bounds,
+                text: b.text.clone(),
+                font_family: "Calibri".to_string(),
+                font_size_pt,
+                bold: false,
+                italic: false,
+                color: RgbaColor::BLACK,
+                z_index: start_z + i,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

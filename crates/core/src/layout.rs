@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::elements::PageContent;
 use crate::ocr::TextBox;
 
 /// Structural role inferred for a reconstructed text block.
@@ -25,12 +26,16 @@ pub struct TextBlock {
 }
 
 /// Complete reconstructed reading-order output for a single PDF page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageLayout {
     pub page_number: usize,
     pub blocks: Vec<TextBlock>,
     pub plain_text: String,
+    /// Optional rich editable page elements (vector shapes, lines, pictures, positioned text boxes)
+    /// extracted from the source PDF. Skipped during IPC serialization to keep preview events light.
+    #[serde(skip)]
+    pub elements: Option<PageContent>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +63,7 @@ pub fn reconstruct_page_layout(
             page_number,
             blocks: Vec::new(),
             plain_text: String::new(),
+            elements: None,
         };
     }
 
@@ -94,6 +100,7 @@ pub fn reconstruct_page_layout(
         page_number,
         blocks,
         plain_text,
+        elements: None,
     }
 }
 

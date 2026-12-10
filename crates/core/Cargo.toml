@@ -24,6 +24,6 @@ base64 = { workspace = true }
 futures-util = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
+zip = "8"
 
 [dev-dependencies]
-zip = "8"
